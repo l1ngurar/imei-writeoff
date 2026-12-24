@@ -3,7 +3,10 @@ const $=id=>document.getElementById(id), KEY='imei-writeoff-prototype-v1';
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let state={groups:[],last:null,size:20,theme:matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'},pending=[],busy=false,timer;
 try{const saved=JSON.parse(localStorage.getItem(KEY));if(saved&&Array.isArray(saved.groups))state={...state,...saved};}catch{showError('Не удалось прочитать сохранённый список. Исходные файлы можно загрузить заново.');}
-function save(){try{localStorage.setItem(KEY,JSON.stringify(state));}catch{showError('Не удалось сохранить список в браузере. Не закрывайте вкладку до завершения работы.');}}
+function save(){
+ try{localStorage.setItem(KEY,JSON.stringify(state));return true;}
+ catch{showError('Не удалось сохранить список в браузере. Не закрывайте вкладку до завершения работы.');return false;}
+}
 function toast(s){$('toast').textContent=s;$('toast').classList.add('visible');clearTimeout(timer);timer=setTimeout(()=>$('toast').classList.remove('visible'),2300);}
 function showError(s){$('errors').textContent=s;$('errors').hidden=!s;}
 function settings(){document.documentElement.dataset.theme=state.theme;document.documentElement.style.setProperty('--imei-size',state.size+'px');$('size').value=state.size;}
@@ -78,6 +81,56 @@ function storeRank(name){
 }
 function canonicalStore(name){return stores[storeRank(name)]?.[0]??name.trim();}
 function storeKey(name){return canonicalStore(name).toLowerCase();}
+function backupKey(group){
+ const signature=JSON.stringify(group.items.map(row=>[row.task,row.imei]));
+ return JSON.stringify([storeKey(group.store),group.date,signature]);
+}
+function exportBackup(){
+ const blob=new Blob([JSON.stringify({format:'imei-writeoff-backup',version:1,groups:state.groups})],{type:'application/json'});
+ const url=URL.createObjectURL(blob);
+ const link=document.createElement('a');
+ link.href=url;
+ link.download='spisanie-backup.json';
+ link.click();
+ setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+async function importBackup(file){
+ let imported;
+ try{
+  const backup=JSON.parse(await file.text());
+  if(backup?.format!=='imei-writeoff-backup'||backup.version!==1||!Array.isArray(backup.groups))throw Error();
+  imported=backup.groups.map(group=>{
+   if(typeof group?.store!=='string'||!group.store.trim()||typeof group.date!=='string'||!validDate(group.date)||!Array.isArray(group.items)||!group.items.length)throw Error();
+   const id=crypto.randomUUID();
+   const items=group.items.map((row,i)=>{
+    if(typeof row?.imei!=='string'||!/^\d{15}$/.test(row.imei))throw Error();
+    return {
+     id:id+':'+i,imei:row.imei,copied:row.copied===true,
+     task:typeof row.task==='string'?row.task:undefined,
+     model:typeof row.model==='string'?row.model:'',
+     sku:typeof row.sku==='string'?row.sku:'',
+    };
+   });
+   return {id,store:canonicalStore(group.store),date:group.date,
+    file:typeof group.file==='string'?group.file:'Резервная копия',
+    signature:JSON.stringify(items.map(row=>[row.task,row.imei])),
+    complete:group.complete===true,items};
+  });
+ }catch{showError('Не удалось прочитать резервную копию Списания.');return;}
+ const known=new Set(state.groups.map(backupKey));
+ const added=imported.filter(group=>{
+  const key=backupKey(group);
+  if(known.has(key))return false;
+  known.add(key);
+  return true;
+ });
+ const previous=state.groups;
+ state.groups=[...previous,...added];
+ if(!save()){state.groups=previous;return;}
+ showError('');
+ render();
+ toast('Добавлено поставок: '+added.length+' · уже было: '+(imported.length-added.length));
+}
 let view='home',historyOrigin='home';
 const expandedHistory=new Set();
 function enter(node,{offset=5,duration=220}={}){
@@ -114,6 +167,7 @@ function finishGroup(g){
 }
 function render(){
  $('drop').hidden=view!=='home';$('importPanel').hidden=view!=='home'||!pending.length;$('homeSummary').hidden=view!=='home';
+ $('backupPanel').hidden=view!=='home';
  $('homeSummary').textContent=`В работе: ${state.groups.filter(g=>!g.complete).length} · В истории: ${state.groups.filter(g=>g.complete).length}`;
  $('resumeWork').hidden=view!=='home'||!state.groups.some(g=>!g.complete);
  $('homeSlot').classList.toggle('open',view!=='home');$('navBack').tabIndex=view==='home'?-1:0;
@@ -161,6 +215,23 @@ function locate(id){for(const g of state.groups){const r=g.items.find(r=>r.id===
 async function copy(id){const r=locate(id);if(!r)return;try{let copied=false;if(navigator.clipboard&&window.isSecureContext){try{await navigator.clipboard.writeText(r.imei);copied=true;}catch{}}if(!copied){const t=document.createElement('textarea');t.value=r.imei;t.style.cssText='position:fixed;top:0;left:0;opacity:0';document.body.append(t);t.select();copied=document.execCommand('copy');t.remove();}if(!copied)throw Error();r.copied=true;state.last=id;save();render();document.querySelector(`[data-copy="${id}"]`)?.focus({preventScroll:true});toast('Скопировано: '+r.imei);}catch{showError('Браузер не разрешил копирование. Номер не отмечен. Попробуйте открыть приложение в Chrome или Edge.');}}
 function confirmAction(title,text,action){$('confirmTitle').textContent=title;$('confirmText').textContent=text;$('confirm').returnValue='';$('confirm').onclose=()=>{if($('confirm').returnValue==='ok')action();};$('confirm').showModal();enter($('confirm'),{offset:8});}
 $('choose').onclick=()=>$('files').click();$('files').onchange=e=>loadFiles([...e.target.files]);$('cancelImport').onclick=()=>{pending=[];renderImports();};$('commitImport').onclick=commit;
+$('exportBackup').onclick=exportBackup;
+$('openBackup').onclick=()=>$('backupFile').click();
+$('backupFile').onchange=event=>{
+ const file=event.target.files[0];
+ event.target.value='';
+ if(file)importBackup(file);
+};
+window.addEventListener('storage',event=>{
+ if(event.key!==KEY||!event.newValue)return;
+ try{
+  const saved=JSON.parse(event.newValue);
+  if(!Array.isArray(saved.groups))return;
+  state={...state,...saved};
+  settings();
+  render();
+ }catch{showError('Не удалось обновить список из другой вкладки.');}
+});
 $('drop').ondragover=e=>{e.preventDefault();$('drop').classList.add('drag');};$('drop').ondragleave=()=>$('drop').classList.remove('drag');$('drop').ondrop=e=>{e.preventDefault();$('drop').classList.remove('drag');loadFiles([...e.dataTransfer.files]);};
 $('search').oninput=render;
 $('historyStore').onchange=()=>{render();enter($('groups'));};
